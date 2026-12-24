@@ -1,10 +1,10 @@
-# fly.toml app configuration file generated for smc-concept on 2026-12-24T20:11:18Z
+# fly.toml app configuration file generated for smc-concept-e9ctwg on 2026-12-24T20:41:36Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
-app = 'smc-concept'
-primary_region = 'iad'
+app = 'smc-concept-e9ctwg'
+primary_region = 'fra'
 
 [build]
 [http_service]
