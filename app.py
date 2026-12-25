@@ -1,11 +1,11 @@
-
 from binance import Client
 import pandas as pd
 import requests
 import time
 from datetime import datetime, timedelta
 import threading
-
+import os
+from flask import Flask, jsonify
 
 # Binance API credentials
 api_key = '8kOTx7V96c8FDa2kxGI9OFuc7A6ofp8VIVUbdwrpxBYlvnwSbq5gRTgCNTa'
@@ -23,10 +23,54 @@ client = Client(api_key, api_secret)
 tracked_coins = []
 tracked_coins_lock = threading.Lock()
 
+# Store latest found coin for API access
+last_found_coin = None
+daily_counter = 0
+state_lock = threading.Lock()
+
 # Configuration
 take_profit_percentages = [0.04, 0.08, 0.12]
 max_coins_per_day = 3
 analysis_interval = 5 * 3600  # 5 hours in seconds
+
+# Flask App for viewing found coin
+app = Flask(__name__)
+
+@app.route("/")
+@app.route("/status")
+def api_status():
+    with state_lock:
+        latest_coin = last_found_coin.copy() if last_found_coin else None
+        current_daily = daily_counter
+    with tracked_coins_lock:
+        active_coins = [
+            {
+                "symbol": c["symbol"],
+                "take_profit_prices": c["take_profit_prices"],
+                "tp_hit": c["tp_hit"],
+                "tracking_start_time": c["tracking_start_time"].strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            for c in tracked_coins
+        ]
+    return jsonify({
+        "last_found_symbol": latest_coin["symbol"] if latest_coin else None,
+        "last_found_details": latest_coin,
+        "daily_counter": current_daily,
+        "tracked_coins": active_coins,
+    })
+
+@app.route("/coin")
+def api_last_coin():
+    with state_lock:
+        latest_coin = last_found_coin.copy() if last_found_coin else None
+    return jsonify({
+        "symbol": latest_coin["symbol"] if latest_coin else None,
+        "data": latest_coin,
+    })
+
+def run_api():
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 def send_to_telegram(message):
     try:
@@ -103,30 +147,45 @@ def find_best_coins():
     return best_symbol
 
 def main_operation():
-    daily_counter = 0
+    global daily_counter, last_found_coin
     last_reset = datetime.now()
 
     while True:
         if (datetime.now() - last_reset) >= timedelta(hours=24):
-            daily_counter = 0
+            with state_lock:
+                daily_counter = 0
             last_reset = datetime.now()
             send_to_telegram("🔄 Daily counter reset")
 
-        if daily_counter < max_coins_per_day:
+        with state_lock:
+            current_daily = daily_counter
+
+        if current_daily < max_coins_per_day:
             best_symbol = find_best_coins()
 
             if best_symbol:
                 price = get_current_price(best_symbol)
                 if price:
                     tp_prices = [price * (1 + p) for p in take_profit_percentages]
+                    found_time = datetime.now()
 
                     with tracked_coins_lock:
                         tracked_coins.append({
                             'symbol': best_symbol,
                             'take_profit_prices': tp_prices,
                             'tp_hit': [False]*3,
-                            'tracking_start_time': datetime.now()
+                            'tracking_start_time': found_time
                         })
+
+                    with state_lock:
+                        last_found_coin = {
+                            'symbol': best_symbol,
+                            'entry_price': price,
+                            'take_profit_prices': tp_prices,
+                            'stop_loss': price * 0.92,
+                            'found_at': found_time.strftime('%Y-%m-%d %H:%M:%S')
+                        }
+                        daily_counter += 1
 
                     message = f"""🚀 New Trade Alert! 🚀
 🔶 Symbol: {best_symbol}
@@ -135,12 +194,13 @@ def main_operation():
 🎯 TP2: ${tp_prices[1]:.5f}
 🎯 TP3: ${tp_prices[2]:.5f}
 🔻 Stop Loss: ${price * 0.92:.5f}
-⏰ Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"""
+⏰ Time: {found_time.strftime('%Y-%m-%d %H:%M:%S')}"""
                     print(f'the best symbole is {best_symbol}')
                     send_to_telegram(message)
-                    daily_counter += 1
 
         time.sleep(analysis_interval)
+
 if __name__ == "__main__":
+    threading.Thread(target=run_api, daemon=True).start()
     threading.Thread(target=monitor_coins, daemon=True).start()
     main_operation()
