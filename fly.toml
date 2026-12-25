@@ -6,8 +6,6 @@
 app = "smc-concept"
 primary_region = "iad"
 
-[processes]
-  app = "python app.py"
 
 [[vm]]
   cpu_kind = "shared"
