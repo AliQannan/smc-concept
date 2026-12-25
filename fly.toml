@@ -1,11 +1,8 @@
-# fly.toml app configuration file generated for smc-concept on 2026-12-24T20:11:18Z
-#
-# See https://docs.fly.io/reference/configuration for information about how to use this file.
-#
-
 app = "smc-concept"
-primary_region = "iad"
+primary_region = "fra"
 
+[build]
+  dockerfile = "Dockerfile"
 
 [[vm]]
   cpu_kind = "shared"
