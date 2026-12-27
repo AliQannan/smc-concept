@@ -1,206 +1,119 @@
-from binance import Client
-import pandas as pd
-import requests
-import time
-from datetime import datetime, timedelta
-import threading
+"""SMC crypto signal bot: alerts only, never places orders."""
+import logging
 import os
-from flask import Flask, jsonify
+import time
 
-# Binance API credentials
-api_key = '8kOTx7V96c8FDa2kxGI9OFuc7A6ofp8VIVUbdwrpxBYlvnwSbq5gRTgCNTa'
-api_secret = 'Xj15wrPbcz9FJjM1qU4zeBhRCmrc1tD6JAmyg3IHyXS7Qv3U1veFt5okMpuq5hmc'
+import requests
+
+
+log = logging.getLogger(__name__)
+# Binance API configuration & credentials
+API = "https://data-api.binance.vision"
+API_KEY = "8kOTx7V96c8FDa2kxGI9OFuc7A6ofp8VIVUbdwrpxBYlvnwSbq5gRTgCNTa"
+API_SECRET = "Xj15wrPbcz9FJjM1qU4zeBhRCmrc1tD6JAmyg3IHyXS7Qv3U1veFt5okMpuq5hmc"
+
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+INTERVAL = "15m"
+SWING = 3
+RR = 2.0
+POLL = 60
 
 # Telegram Bot Details
-bot_token = '7892171761:AAFTAgpRJNLOGVU217Y2yZGjT7Vw7Nunt_c'  # Replace with your Telegram bot token
-chat_id = '-1002449588508'  # Replace with your Telegram chat ID
+TOKEN = "7892171761:AAFTAgpRJNLOGVU217Y2yZGjT7Vw7Nunt_c"
+CHAT_ID = "-1002449588508"
+def fetch_candles(symbol):
+    r = requests.get(f"{API}/api/v3/klines",
+                     params={"symbol": symbol, "interval": INTERVAL, "limit": 300}, timeout=15)
+    r.raise_for_status()
+    now = time.time() * 1000
+    # keep closed candles only (k[6] = close time)
+    return [{"t": k[0], "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4])}
+            for k in r.json() if k[6] < now]
 
 
-# Initialize Binance Client
-client = Client(api_key, api_secret)
+def is_swing(c, i, key, pick):
+    window = c[i - SWING:i + SWING + 1]
+    return c[i][key] == pick(x[key] for x in window)
 
-# List to store tracked coins
-tracked_coins = []
-tracked_coins_lock = threading.Lock()
 
-# Store latest found coin for API access
-last_found_coin = None
-daily_counter = 0
-state_lock = threading.Lock()
-
-# Configuration
-take_profit_percentages = [0.04, 0.08, 0.12]
-max_coins_per_day = 3
-analysis_interval = 5 * 3600  # 5 hours in seconds
-
-# Flask App for viewing found coin
-app = Flask(__name__)
-
-@app.route("/")
-@app.route("/status")
-def api_status():
-    with state_lock:
-        latest_coin = last_found_coin.copy() if last_found_coin else None
-        current_daily = daily_counter
-    with tracked_coins_lock:
-        active_coins = [
-            {
-                "symbol": c["symbol"],
-                "take_profit_prices": c["take_profit_prices"],
-                "tp_hit": c["tp_hit"],
-                "tracking_start_time": c["tracking_start_time"].strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            for c in tracked_coins
-        ]
-    return jsonify({
-        "last_found_symbol": latest_coin["symbol"] if latest_coin else None,
-        "last_found_details": latest_coin,
-        "daily_counter": current_daily,
-        "tracked_coins": active_coins,
-    })
-
-@app.route("/coin")
-def api_last_coin():
-    with state_lock:
-        latest_coin = last_found_coin.copy() if last_found_coin else None
-    return jsonify({
-        "symbol": latest_coin["symbol"] if latest_coin else None,
-        "data": latest_coin,
-    })
-
-def run_api():
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
-
-def send_to_telegram(message):
-    try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {'chat_id': chat_id, 'text': message, 'parse_mode': 'Markdown'}
-        requests.post(url, data=payload)
-    except Exception as e:
-        print(f"Telegram error: {e}")
-
-def get_current_price(symbol):
-    try:
-        avg_price = client.get_avg_price(symbol=symbol)
-        return float(avg_price['price'])
-    except Exception as e:
-        print(f"Price error for {symbol}: {e}")
-        return None
-
-def analyze_smc(symbol):
-    try:
-        klines = client.get_klines(symbol=symbol, interval='1h', limit=50)
-        data = pd.DataFrame(klines, columns=[
-            'timestamp', 'open', 'high', 'low', 'close', 'volume',
-            'close_time', 'quote_asset_volume', 'trades',
-            'taker_buy_base', 'taker_buy_quote', 'ignore'
-        ]).astype(float)
-
-        bos_up = data['close'].iloc[-1] > data['high'].shift(1).iloc[-1]
-        fvg_up = max(0, data['low'].iloc[-3] - data['high'].iloc[-2])
-        return 5 * bos_up + 3 * (fvg_up > 0)
-    except Exception as e:
-        print(f"SMC analysis failed: {e}")
-        return None
-
-def monitor_coins():
-    while True:
-        with tracked_coins_lock:
-            for coin in tracked_coins[:]:
-                symbol = coin['symbol']
-                price = get_current_price(symbol)
-
-                if price:
-                    for i, tp in enumerate(coin['take_profit_prices']):
-                        if not coin['tp_hit'][i] and price >= tp:
-                            print(f"🎯 TP{i+1} Hit! {symbol} @ ${price:.5f}")
-                            send_to_telegram(f"🎯 TP{i+1} Hit! {symbol} @ ${price:.5f}")
-                            coin['tp_hit'][i] = True
-
-                    time_diff = datetime.now() - coin['tracking_start_time']
-                    if all(coin['tp_hit']) or time_diff > timedelta(hours=48):
-                        tracked_coins.remove(coin)
-                        send_to_telegram(f"⏳ Tracking ended for {symbol}")
-        time.sleep(60)
-
-def find_best_coins():
-    symbols = [s['symbol'] for s in client.get_exchange_info()['symbols']
-               if s['status'] == 'TRADING' and s['symbol'].endswith('USDT')]
-
-    best_symbol = None
-    best_score = -1
-
-    for symbol in symbols:
-        with tracked_coins_lock:
-            if any(c['symbol'] == symbol for c in tracked_coins):
-                continue
-
-        price = get_current_price(symbol)
-        if not price or price < 0.001:
+def build_signal(c, side, start, end, kind):
+    """Find an FVG and order block inside the impulse leg c[start..end]."""
+    long = side == "BUY"
+    for i in range(end, start + 1, -1):
+        gap = c[i]["l"] > c[i - 2]["h"] if long else c[i]["h"] < c[i - 2]["l"]
+        if not gap:
             continue
+        # order block: last opposite-colour candle before the gap
+        for j in range(i - 2, max(start - 1, 0) - 1, -1):
+            opposite = c[j]["c"] < c[j]["o"] if long else c[j]["c"] > c[j]["o"]
+            if opposite:
+                entry = c[j]["h"] if long else c[j]["l"]
+                stop = c[j]["l"] if long else c[j]["h"]
+                risk = abs(entry - stop)
+                if risk == 0:
+                    return None
+                target = entry + RR * risk if long else entry - RR * risk
+                return {"side": side, "kind": kind, "entry": entry, "stop": stop,
+                        "target": target, "time": c[end]["t"]}
+    return None
 
-        score = analyze_smc(symbol)
-        if score and score > best_score:
-            best_symbol, best_score = symbol, score
 
-    return best_symbol
+def analyze(c):
+    """Return a signal only if the LAST closed candle broke structure."""
+    high = low = None  # (index, price) of the latest unbroken swing
+    trend = 0
+    last = len(c) - 1
+    for i in range(2 * SWING, len(c)):
+        p = i - SWING  # swing is confirmed SWING candles later
+        if is_swing(c, p, "h", max):
+            high = (p, c[p]["h"])
+        if is_swing(c, p, "l", min):
+            low = (p, c[p]["l"])
+        if high and c[i]["c"] > high[1]:
+            kind = "BOS" if trend == 1 else "CHoCH"
+            if i == last and low:
+                return build_signal(c, "BUY", low[0], i, kind)
+            trend, high = 1, None
+        elif low and c[i]["c"] < low[1]:
+            kind = "BOS" if trend == -1 else "CHoCH"
+            if i == last and high:
+                return build_signal(c, "SELL", high[0], i, kind)
+            trend, low = -1, None
+    return None
 
-def main_operation():
-    global daily_counter, last_found_coin
-    last_reset = datetime.now()
 
+def notify(text):
+    log.info(text.replace("\n", " | "))
+    if not (TOKEN and CHAT_ID):
+        return
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                          json={"chat_id": CHAT_ID, "text": text}, timeout=15)
+        if not r.ok:
+            log.error("Telegram error %s", r.status_code)
+    except requests.RequestException as e:
+        log.error("Telegram failed: %s", type(e).__name__)  # never log the token
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    notify(f"SMC bot started: {', '.join(SYMBOLS)} ({INTERVAL})")
+    sent = {}
     while True:
-        if (datetime.now() - last_reset) >= timedelta(hours=24):
-            with state_lock:
-                daily_counter = 0
-            last_reset = datetime.now()
-            send_to_telegram("🔄 Daily counter reset")
+        for symbol in SYMBOLS:
+            try:
+                s = analyze(fetch_candles(symbol))
+                if s and sent.get(symbol) != s["time"]:
+                    sent[symbol] = s["time"]
+                    notify(f"{s['side']} {symbol} ({INTERVAL}) - {s['kind']}\n"
+                           f"Entry (order block): {s['entry']:.8g}\n"
+                           f"Stop loss: {s['stop']:.8g}\n"
+                           f"Take profit: {s['target']:.8g}\n"
+                           "Not financial advice.")
+            except Exception:
+                log.exception("Error while checking %s", symbol)
+        time.sleep(POLL)
 
-        with state_lock:
-            current_daily = daily_counter
-
-        if current_daily < max_coins_per_day:
-            best_symbol = find_best_coins()
-
-            if best_symbol:
-                price = get_current_price(best_symbol)
-                if price:
-                    tp_prices = [price * (1 + p) for p in take_profit_percentages]
-                    found_time = datetime.now()
-
-                    with tracked_coins_lock:
-                        tracked_coins.append({
-                            'symbol': best_symbol,
-                            'take_profit_prices': tp_prices,
-                            'tp_hit': [False]*3,
-                            'tracking_start_time': found_time
-                        })
-
-                    with state_lock:
-                        last_found_coin = {
-                            'symbol': best_symbol,
-                            'entry_price': price,
-                            'take_profit_prices': tp_prices,
-                            'stop_loss': price * 0.92,
-                            'found_at': found_time.strftime('%Y-%m-%d %H:%M:%S')
-                        }
-                        daily_counter += 1
-
-                    message = f"""🚀 New Trade Alert! 🚀
-🔶 Symbol: {best_symbol}
-💰 Entry Price: ${price:.5f}
-🎯 TP1: ${tp_prices[0]:.5f}
-🎯 TP2: ${tp_prices[1]:.5f}
-🎯 TP3: ${tp_prices[2]:.5f}
-🔻 Stop Loss: ${price * 0.92:.5f}
-⏰ Time: {found_time.strftime('%Y-%m-%d %H:%M:%S')}"""
-                    print(f'the best symbole is {best_symbol}')
-                    send_to_telegram(message)
-
-        time.sleep(analysis_interval)
 
 if __name__ == "__main__":
-    threading.Thread(target=run_api, daemon=True).start()
-    threading.Thread(target=monitor_coins, daemon=True).start()
-    main_operation()
+    main()
